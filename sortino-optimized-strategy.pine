@@ -1,0 +1,398 @@
+// ============================================================================
+// SORTINO-OPTIMIZED REGIME-ADAPTIVE STRATEGY v1.0
+// Pine Script v6 | Daily Timeframe | Long/Flat
+// ============================================================================
+// Architecture: Layered signal system with regime filtering and aggressive
+// downside volatility control. Designed to maximize Sortino Ratio vs Buy & Hold.
+//
+// Signal Layers:
+//   1. Trend Layer   — 200 EMA slope + ADX directional strength
+//   2. Volatility    — ATR percentile regime filter
+//   3. Momentum      — RSI regime shift + MACD histogram confirmation
+//
+// Risk Engine:
+//   - ATR-based stop loss
+//   - Volatility-adjusted position sizing
+//   - Trailing stop (ATR-based)
+//   - Drawdown circuit breaker
+//   - Time-based stop (stale trade exit)
+//
+// Metrics Dashboard:
+//   - Custom Sortino Ratio (strategy vs Buy & Hold)
+//   - Win Rate, Max Drawdown, CAGR, Calmar Ratio, Profit Factor
+//   - Buy & Hold equity overlay
+// ============================================================================
+
+//@version=6
+strategy("Sortino-Optimized Regime-Adaptive Strategy",
+     overlay        = true,
+     initial_capital = 100000,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value = 100,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.1,
+     slippage       = 2,
+     pyramiding     = 0,
+     calc_on_every_tick = false,
+     process_orders_on_close = false)
+
+// ============================================================================
+// INPUT GROUPS
+// ============================================================================
+
+// --- Trend Settings ---
+i_emaLen        = input.int(200,  "EMA Length",           minval=50,  maxval=400,  group="Trend Settings",
+                 tooltip="Long-term trend filter. Price must be above this EMA and its slope must be positive for long entries.")
+i_emaSlopeLen   = input.int(10,   "EMA Slope Lookback",   minval=3,   maxval=30,   group="Trend Settings",
+                 tooltip="Number of bars to measure EMA slope direction. Shorter = more responsive, longer = smoother.")
+i_adxLen        = input.int(14,   "ADX Length",           minval=7,   maxval=30,   group="Trend Settings",
+                 tooltip="ADX period for measuring trend strength.")
+i_adxThresh     = input.int(20,   "ADX Threshold",        minval=10,  maxval=40,   group="Trend Settings",
+                 tooltip="Minimum ADX value to confirm a trending environment. Below this, the strategy stays flat.")
+
+// --- Volatility Settings ---
+i_atrLen        = input.int(14,   "ATR Length",           minval=5,   maxval=30,   group="Volatility Settings",
+                 tooltip="ATR period used for stop losses, position sizing, and volatility regime detection.")
+i_volPctLen     = input.int(100,  "Volatility Percentile Lookback", minval=50, maxval=252, group="Volatility Settings",
+                 tooltip="Lookback window for computing ATR percentile rank. Used to identify extreme volatility regimes.")
+i_volCeiling    = input.int(85,   "Volatility Ceiling Percentile", minval=60, maxval=99, group="Volatility Settings",
+                 tooltip="When ATR percentile exceeds this level, new entries are blocked (crisis filter).")
+
+// --- Momentum Settings ---
+i_rsiLen        = input.int(14,   "RSI Length",           minval=7,   maxval=21,   group="Momentum Settings",
+                 tooltip="RSI period for momentum confirmation.")
+i_rsiEntry      = input.int(50,   "RSI Entry Threshold",  minval=40,  maxval=60,   group="Momentum Settings",
+                 tooltip="RSI must be above this level to confirm bullish momentum.")
+i_macdFast      = input.int(12,   "MACD Fast Length",     minval=8,   maxval=16,   group="Momentum Settings")
+i_macdSlow      = input.int(26,   "MACD Slow Length",     minval=20,  maxval=35,   group="Momentum Settings")
+i_macdSignal    = input.int(9,    "MACD Signal Length",   minval=5,   maxval=14,   group="Momentum Settings")
+
+// --- Risk Settings ---
+i_stopAtrMult   = input.float(2.5, "Stop Loss ATR Multiple", minval=1.0, maxval=5.0, step=0.5, group="Risk Settings",
+                 tooltip="Initial stop loss distance as a multiple of ATR. Higher = wider stop, fewer whipsaws but larger losses.")
+i_trailAtrMult  = input.float(3.0, "Trailing Stop ATR Multiple", minval=1.5, maxval=6.0, step=0.5, group="Risk Settings",
+                 tooltip="Trailing stop distance as ATR multiple. Activates once trade is profitable.")
+i_maxDDPct      = input.float(15.0, "Max Drawdown Circuit Breaker %", minval=5.0, maxval=30.0, step=1.0, group="Risk Settings",
+                 tooltip="If portfolio drawdown from peak exceeds this %, all positions are closed and new entries are blocked until recovery.")
+i_timeBars      = input.int(40,   "Time Stop (bars)",     minval=10,  maxval=100,  group="Risk Settings",
+                 tooltip="Maximum holding period. If a trade hasn't hit its target or trailing stop within this many bars, exit.")
+i_riskPctTrade  = input.float(1.0, "Risk Per Trade %",    minval=0.25, maxval=3.0, step=0.25, group="Risk Settings",
+                 tooltip="Maximum portfolio percentage risked per trade. Controls position sizing via ATR-based volatility adjustment.")
+
+// --- Benchmark Settings ---
+i_riskFreeRate  = input.float(4.0, "Risk-Free Rate % (annualized)", minval=0.0, maxval=10.0, step=0.5, group="Benchmark Settings",
+                 tooltip="Annual risk-free rate for Sortino Ratio calculation.")
+
+// ============================================================================
+// CORE INDICATOR CALCULATIONS
+// ============================================================================
+
+// --- Trend Layer ---
+ema200          = ta.ema(close, i_emaLen)
+emaSlope        = ema200 - ema200[i_emaSlopeLen]
+emaSlopeUp      = emaSlope > 0
+
+// ADX calculation
+[diPlus, diMinus, adxValue] = ta.dmi(i_adxLen, i_adxLen)
+trendStrong     = adxValue >= i_adxThresh
+trendBullish    = diPlus > diMinus
+
+// Combined trend signal: price above EMA, EMA slope positive, ADX trending, DI+ > DI-
+trendLong       = close > ema200 and emaSlopeUp and trendStrong and trendBullish
+
+// --- Volatility Layer ---
+atrValue        = ta.atr(i_atrLen)
+
+// ATR percentile rank (manual calculation for robustness)
+var float volPctRank = 50.0
+if bar_index >= i_volPctLen
+    count = 0
+    for j = 1 to i_volPctLen
+        if atrValue > atrValue[j]
+            count += 1
+    volPctRank := (count / i_volPctLen) * 100.0
+
+// Volatility filter: block entries in extreme volatility (crisis avoidance)
+volAllowEntry   = volPctRank < i_volCeiling
+
+// --- Momentum Layer ---
+rsiValue        = ta.rsi(close, i_rsiLen)
+rsiBullish      = rsiValue > i_rsiEntry
+
+[macdLine, signalLine, histLine] = ta.macd(close, i_macdFast, i_macdSlow, i_macdSignal)
+macdBullish     = histLine > histLine[1]  // Histogram rising = momentum accelerating
+
+// Combined momentum signal
+momentumConfirm = rsiBullish and macdBullish
+
+// ============================================================================
+// DRAWDOWN CIRCUIT BREAKER
+// ============================================================================
+
+var float equityPeak  = strategy.initial_capital
+equityPeak           := math.max(equityPeak, strategy.equity)
+currentDD            = (equityPeak - strategy.equity) / equityPeak * 100.0
+circuitBreakerActive = currentDD >= i_maxDDPct
+
+// Reset circuit breaker when equity recovers to within 50% of the DD threshold
+circuitBreakerReset  = currentDD < (i_maxDDPct * 0.5)
+var bool ddLockout   = false
+if circuitBreakerActive
+    ddLockout := true
+if circuitBreakerReset and ddLockout
+    ddLockout := false
+
+// ============================================================================
+// ENTRY / EXIT LOGIC
+// ============================================================================
+
+// Full entry signal: all three layers agree + risk filters pass
+entrySignal = trendLong and volAllowEntry and momentumConfirm and not ddLockout
+
+// Track bars in trade for time stop
+var int barsInTrade = 0
+if strategy.position_size > 0
+    barsInTrade += 1
+else
+    barsInTrade := 0
+
+// --- Position Sizing: Volatility-adjusted ---
+// Risk budget in dollars
+riskBudget      = strategy.equity * (i_riskPctTrade / 100.0)
+// Stop distance in price
+stopDistance     = atrValue * i_stopAtrMult
+// Shares based on risk budget / stop distance
+qtyShares       = stopDistance > 0 ? math.floor(riskBudget / stopDistance) : 0
+// Cap at 100% of equity
+maxShares        = math.floor(strategy.equity / close)
+positionSize     = math.min(qtyShares, maxShares)
+
+// --- Entry ---
+var float entryPrice   = na
+var float initialStop  = na
+var float trailStop    = na
+
+if entrySignal and strategy.position_size == 0 and positionSize > 0
+    entryPrice  := close
+    initialStop := close - stopDistance
+    trailStop   := close - (atrValue * i_trailAtrMult)
+    strategy.entry("Long", strategy.long, qty=positionSize)
+
+// --- Trailing Stop Update ---
+if strategy.position_size > 0
+    newTrail  = close - (atrValue * i_trailAtrMult)
+    trailStop := math.max(nz(trailStop, 0), newTrail)
+
+// --- Exit Conditions ---
+// 1. Initial stop loss hit
+exitStopLoss    = strategy.position_size > 0 and close <= initialStop
+// 2. Trailing stop hit (only when in profit)
+exitTrailing    = strategy.position_size > 0 and close > entryPrice and close <= trailStop
+// 3. Time stop
+exitTimeStop    = strategy.position_size > 0 and barsInTrade >= i_timeBars
+// 4. Circuit breaker forced exit
+exitCircuit     = strategy.position_size > 0 and ddLockout
+// 5. Trend reversal exit: EMA slope turns negative
+exitTrendLoss   = strategy.position_size > 0 and not emaSlopeUp
+
+if exitStopLoss
+    strategy.close("Long", comment="Stop Loss")
+if exitTrailing
+    strategy.close("Long", comment="Trailing Stop")
+if exitTimeStop
+    strategy.close("Long", comment="Time Stop")
+if exitCircuit
+    strategy.close("Long", comment="DD Circuit Breaker")
+if exitTrendLoss
+    strategy.close("Long", comment="Trend Reversal")
+
+// ============================================================================
+// CUSTOM PERFORMANCE METRICS
+// ============================================================================
+
+// --- Daily Return Tracking ---
+var float prevEquity       = strategy.initial_capital
+var float sumReturns       = 0.0
+var float sumDownsideSq    = 0.0
+var int   totalBars        = 0
+var float maxDDStrat       = 0.0
+var float peakEquityMetric = strategy.initial_capital
+
+// Buy & Hold tracking
+var float bhStartPrice = na
+if bar_index == 0
+    bhStartPrice := close
+bhEquity = strategy.initial_capital * (close / nz(bhStartPrice, close))
+
+var float prevBHEquity     = strategy.initial_capital
+var float sumBHReturns     = 0.0
+var float sumBHDownsideSq  = 0.0
+var float maxDDBH          = 0.0
+var float peakBH           = strategy.initial_capital
+
+// Daily risk-free rate
+dailyRF = i_riskFreeRate / 100.0 / 252.0
+
+// Update metrics each bar
+if bar_index > 0
+    totalBars += 1
+
+    // --- Strategy metrics ---
+    dailyReturn   = prevEquity > 0 ? (strategy.equity - prevEquity) / prevEquity : 0.0
+    sumReturns   += dailyReturn
+    excessReturn  = dailyReturn - dailyRF
+    if excessReturn < 0
+        sumDownsideSq += excessReturn * excessReturn
+
+    peakEquityMetric := math.max(peakEquityMetric, strategy.equity)
+    ddStrat          = peakEquityMetric > 0 ? (peakEquityMetric - strategy.equity) / peakEquityMetric * 100.0 : 0.0
+    maxDDStrat      := math.max(maxDDStrat, ddStrat)
+    prevEquity      := strategy.equity
+
+    // --- Buy & Hold metrics ---
+    bhReturn        = prevBHEquity > 0 ? (bhEquity - prevBHEquity) / prevBHEquity : 0.0
+    sumBHReturns   += bhReturn
+    bhExcess        = bhReturn - dailyRF
+    if bhExcess < 0
+        sumBHDownsideSq += bhExcess * bhExcess
+
+    peakBH      := math.max(peakBH, bhEquity)
+    ddBH         = peakBH > 0 ? (peakBH - bhEquity) / peakBH * 100.0 : 0.0
+    maxDDBH     := math.max(maxDDBH, ddBH)
+    prevBHEquity := bhEquity
+
+// --- Compute final metrics ---
+avgReturn       = totalBars > 0 ? sumReturns / totalBars : 0.0
+downsideDev     = totalBars > 0 ? math.sqrt(sumDownsideSq / totalBars) : 0.0
+sortinoStrat    = downsideDev > 0 ? (avgReturn - dailyRF) / downsideDev : 0.0
+// Annualize: multiply by sqrt(252)
+sortinoStratAnn = sortinoStrat * math.sqrt(252)
+
+avgBHReturn     = totalBars > 0 ? sumBHReturns / totalBars : 0.0
+bhDownsideDev   = totalBars > 0 ? math.sqrt(sumBHDownsideSq / totalBars) : 0.0
+sortinoBH       = bhDownsideDev > 0 ? (avgBHReturn - dailyRF) / bhDownsideDev : 0.0
+sortinoBHAnn    = sortinoBH * math.sqrt(252)
+
+// Sortino improvement
+sortinoImprPct  = sortinoBHAnn != 0 ? ((sortinoStratAnn - sortinoBHAnn) / math.abs(sortinoBHAnn)) * 100.0 : 0.0
+
+// CAGR
+yearsElapsed    = totalBars / 252.0
+cagrStrat       = yearsElapsed > 0 and strategy.equity > 0 ? (math.pow(strategy.equity / strategy.initial_capital, 1.0 / yearsElapsed) - 1.0) * 100.0 : 0.0
+cagrBH          = yearsElapsed > 0 and bhEquity > 0 ? (math.pow(bhEquity / strategy.initial_capital, 1.0 / yearsElapsed) - 1.0) * 100.0 : 0.0
+
+// Calmar Ratio
+calmarStrat     = maxDDStrat > 0 ? cagrStrat / maxDDStrat : 0.0
+calmarBH        = maxDDBH > 0 ? cagrBH / maxDDBH : 0.0
+
+// Win Rate & Profit Factor from built-in stats
+winRate         = strategy.closedtrades > 0 ? (strategy.wintrades / strategy.closedtrades) * 100.0 : 0.0
+grossProfit     = strategy.grossprofit
+grossLoss       = math.abs(strategy.grossloss)
+profitFactor    = grossLoss > 0 ? grossProfit / grossLoss : 0.0
+
+// ============================================================================
+// PLOTS
+// ============================================================================
+
+// EMA overlay
+plot(ema200, "200 EMA", color=color.new(color.orange, 20), linewidth=2)
+
+// Entry/exit markers
+plotshape(entrySignal and strategy.position_size == 0, "Entry Signal", shape.triangleup,
+     location.belowbar, color.new(color.green, 0), size=size.small)
+plotshape(exitStopLoss, "Stop Loss Exit", shape.triangledown,
+     location.abovebar, color.new(color.red, 0), size=size.small)
+plotshape(exitTrailing, "Trail Exit", shape.triangledown,
+     location.abovebar, color.new(color.blue, 0), size=size.small)
+
+// Stop levels
+plot(strategy.position_size > 0 ? initialStop : na, "Initial Stop", color=color.new(color.red, 50), style=plot.style_linebr)
+plot(strategy.position_size > 0 ? trailStop : na, "Trail Stop", color=color.new(color.blue, 50), style=plot.style_linebr)
+
+// Regime background
+bgcolor(ddLockout ? color.new(color.red, 90) : na, title="DD Lockout")
+bgcolor(not volAllowEntry ? color.new(color.orange, 92) : na, title="Vol Ceiling")
+
+// ============================================================================
+// BUY & HOLD EQUITY COMPARISON (separate pane)
+// ============================================================================
+
+// NOTE: To see equity curves, add this indicator to a separate pane or use
+// TradingView's built-in equity display. The table below provides numeric comparison.
+
+// ============================================================================
+// PERFORMANCE DASHBOARD TABLE
+// ============================================================================
+
+var table perfTable = table.new(position.top_right, 3, 10,
+     bgcolor=color.new(color.black, 10),
+     border_color=color.gray,
+     border_width=1,
+     frame_color=color.gray,
+     frame_width=2)
+
+if barstate.islastconfirmedhistory or barstate.islast
+    // Header
+    table.cell(perfTable, 0, 0, "Metric",        text_color=color.white, text_size=size.small, bgcolor=color.new(color.gray, 30))
+    table.cell(perfTable, 1, 0, "Strategy",       text_color=color.white, text_size=size.small, bgcolor=color.new(color.gray, 30))
+    table.cell(perfTable, 2, 0, "Buy & Hold",     text_color=color.white, text_size=size.small, bgcolor=color.new(color.gray, 30))
+
+    // Sortino Ratio (annualized)
+    sortColor = sortinoStratAnn > sortinoBHAnn ? color.green : color.red
+    table.cell(perfTable, 0, 1, "Sortino (ann.)", text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 1, 1, str.tostring(sortinoStratAnn, "#.##"), text_color=sortColor, text_size=size.small)
+    table.cell(perfTable, 2, 1, str.tostring(sortinoBHAnn, "#.##"),    text_color=color.white, text_size=size.small)
+
+    // Sortino Improvement
+    imprColor = sortinoImprPct > 0 ? color.green : color.red
+    table.cell(perfTable, 0, 2, "Sortino Impr %", text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 1, 2, str.tostring(sortinoImprPct, "#.#") + "%", text_color=imprColor, text_size=size.small)
+    table.cell(perfTable, 2, 2, "baseline",        text_color=color.gray,  text_size=size.small)
+
+    // Win Rate
+    wrColor = winRate >= 60 ? color.green : winRate >= 50 ? color.yellow : color.red
+    table.cell(perfTable, 0, 3, "Win Rate",       text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 1, 3, str.tostring(winRate, "#.#") + "%", text_color=wrColor, text_size=size.small)
+    table.cell(perfTable, 2, 3, "—",              text_color=color.gray,  text_size=size.small)
+
+    // Profit Factor
+    pfColor = profitFactor >= 1.5 ? color.green : profitFactor >= 1.0 ? color.yellow : color.red
+    table.cell(perfTable, 0, 4, "Profit Factor",  text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 1, 4, str.tostring(profitFactor, "#.##"), text_color=pfColor, text_size=size.small)
+    table.cell(perfTable, 2, 4, "—",              text_color=color.gray,  text_size=size.small)
+
+    // Max Drawdown
+    ddColor = maxDDStrat < maxDDBH ? color.green : color.red
+    table.cell(perfTable, 0, 5, "Max Drawdown",   text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 1, 5, str.tostring(maxDDStrat, "#.#") + "%", text_color=ddColor, text_size=size.small)
+    table.cell(perfTable, 2, 5, str.tostring(maxDDBH, "#.#") + "%",   text_color=color.white, text_size=size.small)
+
+    // CAGR
+    cagrColor = cagrStrat > cagrBH ? color.green : color.red
+    table.cell(perfTable, 0, 6, "CAGR",          text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 1, 6, str.tostring(cagrStrat, "#.#") + "%", text_color=cagrColor, text_size=size.small)
+    table.cell(perfTable, 2, 6, str.tostring(cagrBH, "#.#") + "%",   text_color=color.white, text_size=size.small)
+
+    // Calmar Ratio
+    calColor = calmarStrat > calmarBH ? color.green : color.red
+    table.cell(perfTable, 0, 7, "Calmar Ratio",  text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 1, 7, str.tostring(calmarStrat, "#.##"), text_color=calColor, text_size=size.small)
+    table.cell(perfTable, 2, 7, str.tostring(calmarBH, "#.##"),   text_color=color.white, text_size=size.small)
+
+    // Downside Deviation (annualized)
+    ddDevStrat = downsideDev * math.sqrt(252) * 100.0
+    ddDevBH    = bhDownsideDev * math.sqrt(252) * 100.0
+    ddDevColor = ddDevStrat < ddDevBH ? color.green : color.red
+    table.cell(perfTable, 0, 8, "Downside Dev %", text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 1, 8, str.tostring(ddDevStrat, "#.##") + "%", text_color=ddDevColor, text_size=size.small)
+    table.cell(perfTable, 2, 8, str.tostring(ddDevBH, "#.##") + "%",   text_color=color.white, text_size=size.small)
+
+    // Total Trades
+    table.cell(perfTable, 0, 9, "Total Trades",  text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 1, 9, str.tostring(strategy.closedtrades), text_color=color.white, text_size=size.small)
+    table.cell(perfTable, 2, 9, "—",             text_color=color.gray,  text_size=size.small)
+
+// ============================================================================
+// END OF STRATEGY
+// ============================================================================
